@@ -158,19 +158,25 @@ class PaymentProvider(models.Model):
 
     # ── State-aware credential validation ────────────────────────────
 
-    @api.constrains("state", "code",
+    # Odoo 20 replaced payment.provider.state (enabled/test/disabled) with
+    # `active` + `is_live`. A freshly installed provider is active and not
+    # live, so "not live" alone no longer means "test mode was switched on":
+    # production credentials are required in live mode (as core does for
+    # required_if_provider fields), sandbox credentials only once the test
+    # provider is published on the website.
+    @api.constrains("active", "is_live", "is_published", "code",
                     "raiffeisen_api_username", "raiffeisen_api_password",
                     "raiffeisen_sandbox_username", "raiffeisen_sandbox_password")
     def _check_raiffeisen_credentials(self):
-        for provider in self.filtered(lambda p: p.code == "raiffeisen"):
-            if provider.state == "enabled":
+        for provider in self.filtered(lambda p: p.code == "raiffeisen" and p.active):
+            if provider.is_live:
                 if not provider.raiffeisen_api_username \
                         or not provider.raiffeisen_api_password:
                     raise ValidationError(
                         _("Production API credentials are required when "
                           "the Raiffeisen provider is enabled.")
                     )
-            elif provider.state == "test":
+            elif provider.is_published:
                 if not provider.raiffeisen_sandbox_username \
                         or not provider.raiffeisen_sandbox_password:
                     raise ValidationError(
@@ -288,7 +294,7 @@ class PaymentProvider(models.Model):
     def _raiffeisen_get_credentials(self):
         """Return (username, password) based on provider state."""
         self.ensure_one()
-        if self.state == "test":
+        if not self.is_live:
             return (
                 self.raiffeisen_sandbox_username or "",
                 self.raiffeisen_sandbox_password or "",

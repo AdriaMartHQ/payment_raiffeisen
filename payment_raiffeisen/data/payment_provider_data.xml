@@ -1,19 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <odoo noupdate="1">
 
-    <!--
-        DinaCard — Serbian national card scheme. Not shipped by Odoo core,
-        so we create it here as a brand (child of the generic Card method).
-    -->
-    <record id="payment_method_dinacard" model="payment.method">
-        <field name="name">DinaCard</field>
-        <field name="code">dinacard</field>
-        <field name="primary_payment_method_id" ref="payment.payment_method_card"/>
-        <field name="image"
-               type="base64"
-               file="payment_raiffeisen/static/src/img/dinacard.png"/>
-    </record>
-
     <record id="payment_provider_raiffeisen" model="payment.provider">
         <field name="name">Raiffeisen RaiAccept</field>
         <field name="code">raiffeisen</field>
@@ -21,23 +8,6 @@
                type="base64"
                file="payment_raiffeisen/static/description/icon.png"/>
         <field name="redirect_form_view_id" ref="redirect_form"/>
-        <!--
-            Link the PRIMARY Card method (required for Odoo's
-            _get_compatible_payment_methods to surface the provider)
-            AND each accepted brand (required for the brand icons
-            to render in the "Secured by Raiffeisen RaiAccept" row
-            on the checkout page). Linking only the primary method
-            hides all brand icons; linking only the brands causes
-            Odoo to report "no supported provider available" on the
-            Card method. Both are required.
-        -->
-        <field name="payment_method_ids"
-               eval="[(6, 0, [
-                   ref('payment.payment_method_card'),
-                   ref('payment.payment_method_visa'),
-                   ref('payment.payment_method_mastercard'),
-                   ref('payment_raiffeisen.payment_method_dinacard'),
-               ])]"/>
         <field name="module_id" ref="base.module_payment_raiffeisen"/>
         <field name="available_country_ids"
                eval="[(6, 0, [
@@ -57,6 +27,60 @@
                    ref('base.fr'),
                    ref('base.uk'),
                ])]"/>
+    </record>
+
+    <!--
+        Odoo 20: payment methods belong to one provider (payment.method.provider_id);
+        payment.provider.payment_method_ids is the inverse One2many. The provider
+        needs the PRIMARY Card method (so it is offered at checkout) and each accepted
+        brand (so the brand icons render under the Card method).
+        On databases upgraded from 19 these records already exist (created by the
+        Odoo upgrade, without XML ids); migrations/20.0.1.7.0/pre-migrate.py binds
+        them to the XML ids below so nothing is duplicated.
+    -->
+    <record id="payment_method_card" model="payment.method">
+        <field name="name">Card</field>
+        <field name="code">card</field>
+        <field name="sequence">10</field>
+        <field name="provider_id" ref="payment_provider_raiffeisen"/>
+        <!-- Refunds are offered only if the (primary) method supports them;
+             the default is "none". Odoo 19's global card method was "partial". -->
+        <field name="support_refund">partial</field>
+        <field name="image" type="bytes" file="payment/static/img/card.png"/>
+        <field name="active">True</field>
+    </record>
+
+    <record id="payment_method_visa" model="payment.method">
+        <field name="name">VISA</field>
+        <field name="code">visa</field>
+        <field name="sequence">50</field>
+        <field name="primary_payment_method_id" ref="payment_method_card"/>
+        <field name="provider_id" ref="payment_provider_raiffeisen"/>
+        <field name="image" type="bytes" file="payment/static/img/visa.png"/>
+        <field name="active">True</field>
+    </record>
+
+    <record id="payment_method_mastercard" model="payment.method">
+        <field name="name">MasterCard</field>
+        <field name="code">mastercard</field>
+        <field name="sequence">50</field>
+        <field name="primary_payment_method_id" ref="payment_method_card"/>
+        <field name="provider_id" ref="payment_provider_raiffeisen"/>
+        <field name="image" type="bytes" file="payment/static/img/mastercard.png"/>
+        <field name="active">True</field>
+    </record>
+
+    <!-- DinaCard — Serbian national card scheme, not shipped by Odoo. -->
+    <record id="payment_method_dinacard" model="payment.method">
+        <field name="name">DinaCard</field>
+        <field name="code">dinacard</field>
+        <field name="sequence">50</field>
+        <field name="primary_payment_method_id" ref="payment_method_card"/>
+        <field name="provider_id" ref="payment_provider_raiffeisen"/>
+        <field name="image"
+               type="base64"
+               file="payment_raiffeisen/static/src/img/dinacard.png"/>
+        <field name="active">True</field>
     </record>
 
 </odoo>

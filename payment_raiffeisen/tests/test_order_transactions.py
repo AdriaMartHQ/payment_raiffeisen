@@ -12,11 +12,13 @@ from unittest.mock import patch
 from odoo.exceptions import ValidationError
 from odoo.tests import TransactionCase, tagged
 
+from .common import RaiffeisenProcessingMixin
+
 PROVIDER = "odoo.addons.payment_raiffeisen.models.payment_provider.PaymentProvider"
 
 
 @tagged("post_install", "-at_install")
-class TestOrderTransactions(TransactionCase):
+class TestOrderTransactions(RaiffeisenProcessingMixin, TransactionCase):
 
     @classmethod
     def setUpClass(cls):
@@ -24,14 +26,16 @@ class TestOrderTransactions(TransactionCase):
         cls.provider = cls.env["payment.provider"].create({
             "name": "Raiffeisen Test",
             "code": "raiffeisen",
-            "state": "test",
+            "is_live": False,
             "raiffeisen_sandbox_username": "u",
             "raiffeisen_sandbox_password": "p",
         })
         cls.rsd = cls.env.ref("base.RSD")
         cls.rsd.active = True
         cls.partner = cls.env["res.partner"].create({"name": "Buyer"})
-        cls.card = cls.env.ref("payment.payment_method_card")
+        # Odoo 20: payment methods are provider-specific.
+        cls.card = cls.env["payment.method"].create(
+            {"name": "Card", "code": "card", "provider_id": cls.provider.id})
 
     def _tx(self, reference):
         return self.env["payment.transaction"].create({
@@ -56,7 +60,7 @@ class TestOrderTransactions(TransactionCase):
         eur = self.env.ref("base.EUR")
         eur.active = True
         tx = self._tx("RTEST-CUR")
-        tx.currency_id = eur
+        self._safe(tx).currency_id = eur
         with self.assertRaises(ValidationError):
             self.provider._raiffeisen_build_order_payload(tx)
 
@@ -65,7 +69,7 @@ class TestOrderTransactions(TransactionCase):
         with patch(PROVIDER + "._raiffeisen_get_order_status", return_value=dict(self.ORDER)), \
                 patch(PROVIDER + "._raiffeisen_get_order_transactions",
                       return_value=[self.PURCHASE]) as get_txs:
-            tx._apply_updates({"reference": tx.reference})
+            self._safe(tx)._apply_updates({"reference": tx.reference})
         get_txs.assert_called_once_with("ORD-1")
         self.assertEqual(tx.raiffeisen_tx_id, "TX-PURCHASE",
                          "Without the purchase transactionId a refund cannot be sent.")
@@ -76,7 +80,7 @@ class TestOrderTransactions(TransactionCase):
         order = dict(self.ORDER, transactions=[self.PURCHASE])
         with patch(PROVIDER + "._raiffeisen_get_order_status", return_value=order), \
                 patch(PROVIDER + "._raiffeisen_get_order_transactions") as get_txs:
-            tx._apply_updates({"reference": tx.reference})
+            self._safe(tx)._apply_updates({"reference": tx.reference})
         get_txs.assert_not_called()
         self.assertEqual(tx.raiffeisen_tx_id, "TX-PURCHASE")
 
@@ -85,20 +89,21 @@ class TestOrderTransactions(TransactionCase):
         with patch(PROVIDER + "._raiffeisen_get_order_status", return_value=dict(self.ORDER)), \
                 patch(PROVIDER + "._raiffeisen_get_order_transactions",
                       side_effect=Exception("gateway down")):
-            tx._apply_updates({"reference": tx.reference})
+            self._safe(tx)._apply_updates({"reference": tx.reference})
         self.assertEqual(tx.state, "done",
                          "The order query says PAID; a failing transaction list must not undo that.")
         self.assertFalse(tx.raiffeisen_tx_id)
 
     def test_refund_of_old_payment_fetches_missing_purchase_id(self):
         source = self._tx("RTEST-4")  # paid before 19.0.1.6.2: no tx id stored
-        source.state = "done"
+        self._safe(source).state = "done"
         refund = source._create_child_transaction(source.amount, is_refund=True)
         with patch(PROVIDER + "._raiffeisen_get_order_transactions",
                    return_value=[self.PURCHASE]), \
                 patch(PROVIDER + "._raiffeisen_refund",
                       return_value={"transactionId": "TX-REFUND", "status": "SUCCESS"}) as send:
             refund._send_refund_request()
+        self._run_processing()
         send.assert_called_once_with("ORD-1", "TX-PURCHASE", 496, "RSD")
         self.assertEqual(source.raiffeisen_tx_id, "TX-PURCHASE")
         self.assertEqual(refund.raiffeisen_tx_id, "TX-REFUND")

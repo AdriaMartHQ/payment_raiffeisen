@@ -3,7 +3,6 @@ from urllib.parse import urlparse, parse_qsl, urlunparse
 
 from odoo import _, api, fields, models
 from odoo.exceptions import ValidationError
-from odoo.service.model import PG_CONCURRENCY_EXCEPTIONS_TO_RETRY
 
 _logger = logging.getLogger(__name__)
 
@@ -181,19 +180,36 @@ class PaymentTransaction(models.Model):
 
         FIX #3 continued: We verify amount/currency against the
         gateway response here, since we skipped base amount validation.
+
+        Odoo 20 runs this from the payment processing cron, with the
+        transaction (and its source) locked, for every payload passed
+        to `_record`. Two payloads are our own:
+
+        - `raiffeisen_poll`: queued by the status poll. A status that is
+          not final, or a failed query, leaves the transaction as it is:
+          a draft must not turn pending, Odoo then mails the customer.
+        - `raiffeisen_refund_response`: the answer to the refund POST,
+          queued by `_send_refund_request`.
         """
         super()._apply_updates(payment_data)
         if self.provider_code != "raiffeisen":
             return
 
+        poll = bool(payment_data.get("raiffeisen_poll"))
         gateway_status = "PENDING"
+        new_tx_id = None  # a poll stores it only with a final status
         if not self.raiffeisen_order_id:
-            self._set_pending()
+            if not poll:
+                self._set_pending()
             return
 
         # Refund child transactions: handle async status updates
         # without re-querying the parent order's invoice amount
         is_refund = bool(self.source_transaction_id)
+        refund_response = payment_data.get("raiffeisen_refund_response")
+        if is_refund and isinstance(refund_response, dict):
+            self._raiffeisen_apply_refund_response(refund_response)
+            return
 
         # Query the gateway authoritatively
         try:
@@ -258,9 +274,9 @@ class PaymentTransaction(models.Model):
                              if t.get("transactionType") == "PURCHASE"),
                             txs[0],
                         )
-                    self.raiffeisen_tx_id = purchase_tx.get(
-                        "transactionId"
-                    )
+                    new_tx_id = purchase_tx.get("transactionId")
+                    if not poll:
+                        self.raiffeisen_tx_id = new_tx_id
 
                 # Authoritative amount/currency verification
                 # using snapshotted values from checkout time
@@ -305,8 +321,16 @@ class PaymentTransaction(models.Model):
                 exc_info=True,
             )
             # Do NOT fall back to unverified notification data.
-            self._set_pending()
+            if not poll:
+                self._set_pending()
             return
+
+        # Map gateway status to Odoo state
+        odoo_state = _STATUS_MAP.get(gateway_status, "pending")
+        if poll and odoo_state == "pending":
+            return  # asked again on the next run
+        if poll and new_tx_id:
+            self.raiffeisen_tx_id = new_tx_id
 
         # Set provider reference for backend display
         # Refund children use their unique tx_id for traceability
@@ -316,9 +340,6 @@ class PaymentTransaction(models.Model):
             self.provider_reference = (
                 self.raiffeisen_order_id or self.raiffeisen_tx_id or ""
             )
-
-        # Map gateway status to Odoo state
-        odoo_state = _STATUS_MAP.get(gateway_status, "pending")
 
         if odoo_state == "done":
             self._set_done()
@@ -386,9 +407,11 @@ class PaymentTransaction(models.Model):
 
         order_id = source_tx.raiffeisen_order_id
         if order_id and not source_tx.raiffeisen_tx_id:
-            source_tx.raiffeisen_tx_id = (
-                source_tx._raiffeisen_successful_purchase_id()
-            )
+            # Backfill of a gateway id the payment should have had; the
+            # source row is locked above and the value never changes.
+            source_tx.with_context(payment_safe_write=True).write({
+                "raiffeisen_tx_id": source_tx._raiffeisen_successful_purchase_id(),
+            })
         tx_id = source_tx.raiffeisen_tx_id
         if not order_id or not tx_id:
             raise ValidationError(
@@ -409,15 +432,36 @@ class PaymentTransaction(models.Model):
             order_id, tx_id, amount_cents, currency
         )
 
-        # Store IDs
+        # Store IDs. The refund transaction was just created by `_refund`:
+        # no other flow writes it (same as Odoo's own providers).
         refund_tx_id = resp.get("transactionId", "")
-        self.raiffeisen_order_id = order_id
-        self.raiffeisen_tx_id = refund_tx_id
-        self.raiffeisen_gateway_currency = currency
-        self.raiffeisen_currency_rate = rate
-        self.provider_reference = refund_tx_id
+        self.with_context(payment_safe_write=True).write({
+            "raiffeisen_order_id": order_id,
+            "raiffeisen_tx_id": refund_tx_id,
+            "raiffeisen_gateway_currency": currency,
+            "raiffeisen_currency_rate": rate,
+            "provider_reference": refund_tx_id,
+        })
 
-        # Verify refund amount from gateway response
+        # The state is set by the processing cron from the response.
+        self._record({
+            "reference": self.reference,
+            "raiffeisen_refund_response": resp,
+        })
+
+    def _raiffeisen_apply_refund_response(self, resp):
+        """Set the refund's state from the answer to the refund POST.
+
+        RaiAccept can answer without a status while it is still
+        processing (seen on production 2026-10-21: no status, SUCCESS
+        three seconds later). An unknown status is pending, never a
+        failure; the cron reads the final one from the gateway.
+        """
+        rate = self.raiffeisen_currency_rate or 1.0
+        currency = self.raiffeisen_gateway_currency or "RSD"
+        factor = self.provider_id._raiffeisen_minor_unit_factor(currency)
+        amount_cents = int(round(abs(self.amount) * rate * factor))
+
         gw_refund_amt = resp.get("amount")
         if gw_refund_amt is not None and abs(gw_refund_amt - amount_cents) > 1:
             self._set_error(
@@ -429,11 +473,6 @@ class PaymentTransaction(models.Model):
             )
             return
 
-        # Close state machine based on actual gateway response.
-        # RaiAccept can answer the refund POST without a status while it
-        # is still processing (seen on production 2026-10-21: no status,
-        # SUCCESS three seconds later). An unknown status is pending, never
-        # a failure; the cron reads the final one from the gateway.
         refund_status = resp.get("status") or ""
         odoo_state = _STATUS_MAP.get(refund_status, "pending")
         if odoo_state == "done":
@@ -449,19 +488,48 @@ class PaymentTransaction(models.Model):
             # Settled later by _cron_raiffeisen_sync_pending_refunds
             self._set_pending()
 
+    # ── Scheduled status queries ─────────────────────────────────────
+    #
+    # Odoo 20 settles a transaction only from payloads passed to
+    # `_record`: the payment processing cron locks the transaction (and
+    # its source), applies the payload and post-processes it once. The
+    # crons below therefore only queue a payload; the gateway is asked
+    # in `_apply_updates`. A transaction that still has a payload
+    # waiting is skipped, so a slow processing run is never flooded; a
+    # payload parked as errored (left for a look, as Odoo does) does not
+    # stop the next run from asking again.
+
+    def _raiffeisen_queue(self, payload):
+        """Queue `payload` for each transaction and wake the processing cron."""
+        if not self:
+            return
+        self.env["payment.data"].create([
+            {"transaction_id": tx.id, "payload": dict(payload, reference=tx.reference)}
+            for tx in self
+        ])
+        self.env.ref("payment.processing_cron")._trigger()
+
     @api.model
     def _cron_raiffeisen_sync_pending_refunds(self):
         """Settle refunds left pending: RaiAccept sends no webhook for
-        them, so their status is read from the gateway."""
+        them, so their status is read from the gateway.
+
+        A refund still in draft but with a gateway transaction id was
+        sent to the bank while the answer was never applied (its queued
+        payload failed and was parked as errored): it is asked about
+        too, or the money would be back with the customer while Odoo
+        still shows nothing refunded."""
         refunds = self.search([
             ("provider_code", "=", "raiffeisen"),
             ("operation", "=", "refund"),
+            "|",
             ("state", "=", "pending"),
+            "&", ("state", "=", "draft"), ("raiffeisen_tx_id", "!=", False),
+            ("payment_data_ids", "not any", [("errored", "=", False)]),
             ("create_date", ">=", fields.Datetime.subtract(
                 fields.Datetime.now(), days=7)),
         ])
-        for tx in refunds:
-            tx._apply_updates({"reference": tx.reference})
+        refunds._raiffeisen_queue({})
 
     # ── Status poll for unfinished payments (19.0.1.6.4) ─────────────
 
@@ -476,18 +544,12 @@ class PaymentTransaction(models.Model):
         downstream (invoice, fiscal receipt) runs. Each run asks the
         gateway about sale payments between 5 minutes and 48 hours old.
 
-        Every transaction is settled through `_process`, the path the
-        webhook and the return use, and committed on its own. A result
-        that is not final (PENDING, an unknown status, a failed query)
-        is rolled back: the transaction stays as it was and is asked
-        about again next run. A draft must not turn pending here: Odoo
-        then marks the quotation sent and mails the customer.
-
-        No lock is held while the gateway is queried. The webhook or
-        return may settle the same payment at the same time; under
-        REPEATABLE READ the second writer of the row fails with a
-        serialization error. Here the transaction is then skipped; an
-        HTTP request is replayed by Odoo and finds it already done.
+        The payments are queued with `raiffeisen_poll`, which makes
+        `_apply_updates` leave a payment untouched while the gateway
+        gives no final status: a draft must not turn pending here, Odoo
+        then marks the quotation sent and mails the customer. A webhook
+        or return settling the same payment meanwhile is applied in
+        order by the processing cron; the poll then finds it settled.
         """
         now = fields.Datetime.now()
         txs = self.search([
@@ -496,101 +558,8 @@ class PaymentTransaction(models.Model):
             ("source_transaction_id", "=", False),
             ("state", "in", ("draft", "pending")),
             ("raiffeisen_order_id", "!=", False),
+            ("payment_data_ids", "not any", [("errored", "=", False)]),
             ("create_date", "<=", fields.Datetime.subtract(now, minutes=5)),
             ("create_date", ">=", fields.Datetime.subtract(now, hours=48)),
         ], order="id", limit=limit)
-        cron = self.env["ir.cron"]
-        cron._commit_progress(remaining=len(txs))
-        for tx in txs:
-            tx._raiffeisen_poll_status()
-            if cron._commit_progress(1) <= 0:
-                break
-
-    def _raiffeisen_poll_status(self):
-        """Ask the gateway about one unfinished payment and settle it.
-
-        The caller commits afterwards. Returns the final state the
-        transaction reached here, or "" when nothing was changed.
-        """
-        self.ensure_one()
-        cr = self.env.cr
-        # Reading the state again starts a fresh snapshot: the webhook
-        # may have settled the payment since the cron searched. The whole
-        # cache goes, not just this record: it was filled before the
-        # last commit and may hold related records changed since.
-        self.env.invalidate_all()
-        if self.state not in ("draft", "pending"):
-            return ""
-        try:
-            with cr.savepoint():
-                self._process("raiffeisen", {"reference": self.reference})
-                if self.state in ("draft", "pending"):
-                    raise _NotFinal()
-        except _NotFinal:
-            self.invalidate_recordset()
-            return ""
-        except PG_CONCURRENCY_EXCEPTIONS_TO_RETRY:
-            _logger.info(
-                "Raiffeisen: payment %s was settled concurrently, skipped.",
-                self.reference,
-            )
-            self.invalidate_recordset()
-            return ""
-        except Exception:
-            _logger.exception(
-                "Raiffeisen: status poll of payment %s failed.",
-                self.reference,
-            )
-            self.invalidate_recordset()
-            return ""
-        state = self.state
-        _logger.info(
-            "Raiffeisen: payment %s settled by status poll: %s.",
-            self.reference, state,
-        )
-        # Commit the bank's verdict before post-processing, so a failure
-        # there cannot undo it; Odoo's post-process cron retries it.
-        self.env["ir.cron"]._commit_progress()
-        self._raiffeisen_post_process_once()
-        return state
-
-    def _raiffeisen_post_process_once(self):
-        """Post-process now (confirm order, invoice, fiscal receipt)
-        unless another flow (the /payment/status poll, Odoo's cron)
-        already did or is doing it.
-
-        A real UPDATE claims the row first: a flow that post-processed
-        it after this snapshot makes it fail, one still at it makes it
-        wait and then fail, and any flow arriving later waits for this
-        one and then fails to write `is_post_processed` itself.
-        """
-        self.ensure_one()
-        cr = self.env.cr
-        try:
-            with cr.savepoint():
-                cr.execute(
-                    "UPDATE payment_transaction SET write_date = write_date"
-                    " WHERE id = %s AND is_post_processed IS NOT TRUE"
-                    " RETURNING id",
-                    [self.id],
-                )
-                if not cr.fetchone():
-                    return
-                self.invalidate_recordset()
-                self._post_process()
-        except PG_CONCURRENCY_EXCEPTIONS_TO_RETRY:
-            _logger.info(
-                "Raiffeisen: payment %s is post-processed by another flow.",
-                self.reference,
-            )
-        except Exception:
-            # Left to Odoo's post-process cron (is_post_processed unset).
-            _logger.exception(
-                "Raiffeisen: post-processing of payment %s failed.",
-                self.reference,
-            )
-        self.invalidate_recordset()
-
-
-class _NotFinal(Exception):
-    """The gateway gave no final status; undo whatever `_process` did."""
+        txs._raiffeisen_queue({"raiffeisen_poll": True})

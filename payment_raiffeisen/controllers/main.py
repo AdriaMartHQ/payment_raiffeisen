@@ -3,7 +3,6 @@ import logging
 
 from odoo import http
 from odoo.http import request
-from odoo.service.model import PG_CONCURRENCY_EXCEPTIONS_TO_RETRY
 
 _logger = logging.getLogger(__name__)
 
@@ -30,10 +29,18 @@ class RaiffeisenController(http.Controller):
             "Raiffeisen return with ref=%s", data.get("ref", "N/A")
         )
 
-        # Use Odoo 19's standard _process flow
-        request.env["payment.transaction"].sudo()._process(
-            "raiffeisen", data
-        )
+        # Odoo 20: queue the data; the processing cron (woken by the
+        # /payment/status page) asks the gateway in _apply_updates.
+        # Only the reference is taken from the browser: the status is
+        # always read from the gateway, and nothing else in the URL (our
+        # own payload flags, uploaded files) may reach the payload.
+        ref = data.get("ref")
+        if isinstance(ref, str) and ref:
+            tx_sudo = request.env["payment.transaction"].sudo()._search_by_reference(
+                "raiffeisen", {"ref": ref}
+            )
+            if tx_sudo:
+                tx_sudo._record({"ref": ref})
 
         return request.redirect("/payment/status")
 
@@ -103,18 +110,15 @@ class RaiffeisenController(http.Controller):
         # off, remote_addr is the direct connection IP.
         remote_ip = request.httprequest.remote_addr or "?"
 
-        # ----- Provider lookup (for security config) -----
-        # We can't call _process before knowing the provider, but the
-        # provider record is needed for IP / signature checks. Use the
-        # first enabled raiffeisen provider; if multi-provider setups
-        # become a real scenario, the gateway notify URL itself can be
-        # made provider-specific (per /payment/raiffeisen/<id>/webhook).
-        provider = request.env["payment.provider"].sudo().search(
-            [("code", "=", "raiffeisen")],
-            order="state desc, id asc",
-            limit=1,
+        # ----- IP allowlist, before anything is looked up -----
+        # A source no Raiffeisen provider accepts is turned away without
+        # touching the transactions, so it cannot probe which order or
+        # transaction ids exist. The provider of the payment is checked
+        # again once the payment is known.
+        providers = request.env["payment.provider"].sudo().search(
+            [("code", "=", "raiffeisen")]
         )
-        if not provider:
+        if not providers:
             _logger.warning(
                 "Raiffeisen webhook: no raiffeisen provider configured "
                 "(remote_ip=%s)", remote_ip,
@@ -122,13 +126,10 @@ class RaiffeisenController(http.Controller):
             return request.make_json_response(
                 {"error": "provider not configured"}, status=503,
             )
-
-        # ----- IP allowlist enforcement -----
-        ip_ok, ip_reason = provider._raiffeisen_webhook_ip_allowed(remote_ip)
-        if not ip_ok:
+        if not any(p._raiffeisen_webhook_ip_allowed(remote_ip)[0] for p in providers):
             _logger.warning(
-                "Raiffeisen webhook REJECTED: %s (remote_ip=%s)",
-                ip_reason, remote_ip,
+                "Raiffeisen webhook REJECTED: ip %s not in any allowlist",
+                remote_ip,
             )
             return request.make_json_response(
                 {"error": "source ip not allowed"}, status=403,
@@ -165,6 +166,56 @@ class RaiffeisenController(http.Controller):
             )
             return request.make_json_response(
                 {"error": "malformed payload structure"}, status=400
+            )
+
+        notification_data = {
+            "orderIdentification": order_data.get(
+                "orderIdentification"
+            ),
+            "merchantOrderReference": order_data.get(
+                "merchantOrderReference"
+            ),
+            "status": order_data.get("status", ""),
+            "transactionId": tx_data.get("transactionId"),
+            "transactionType": tx_data.get("transactionType"),
+        }
+
+        # ----- Transaction and provider lookup -----
+        # The security config (IP allowlist, signature mode) is that of
+        # the provider that handled the payment, never "some" Raiffeisen
+        # provider. An unknown payment is acknowledged and ignored.
+        for key in ("orderIdentification", "merchantOrderReference", "transactionId"):
+            if notification_data[key] is not None and not isinstance(
+                notification_data[key], (str, int)
+            ):
+                _logger.warning(
+                    "Raiffeisen webhook: %s is not a scalar (remote_ip=%s)",
+                    key, remote_ip,
+                )
+                return request.make_json_response(
+                    {"error": "malformed payload structure"}, status=400
+                )
+        tx_sudo = request.env["payment.transaction"].sudo()._search_by_reference(
+            "raiffeisen", notification_data
+        )
+        if not tx_sudo:
+            _logger.warning(
+                "Raiffeisen webhook: no transaction for order=%s "
+                "(remote_ip=%s)",
+                order_data.get("orderIdentification", "?"), remote_ip,
+            )
+            return ""
+        provider = tx_sudo.provider_id
+
+        # ----- IP allowlist enforcement -----
+        ip_ok, ip_reason = provider._raiffeisen_webhook_ip_allowed(remote_ip)
+        if not ip_ok:
+            _logger.warning(
+                "Raiffeisen webhook REJECTED: %s (remote_ip=%s)",
+                ip_reason, remote_ip,
+            )
+            return request.make_json_response(
+                {"error": "source ip not allowed"}, status=403,
             )
 
         # ----- Signature verification (mode-driven) -----
@@ -220,33 +271,10 @@ class RaiffeisenController(http.Controller):
             sig_reason,
         )
 
-        notification_data = {
-            "orderIdentification": order_data.get(
-                "orderIdentification"
-            ),
-            "merchantOrderReference": order_data.get(
-                "merchantOrderReference"
-            ),
-            "status": order_data.get("status", ""),
-            "transactionId": tx_data.get("transactionId"),
-            "transactionType": tx_data.get("transactionType"),
-        }
-
-        try:
-            request.env["payment.transaction"].sudo()._process(
-                "raiffeisen", notification_data
-            )
-        except PG_CONCURRENCY_EXCEPTIONS_TO_RETRY:
-            # The status poll cron (or the return) settled the payment at
-            # the same time. Let Odoo replay the request on a fresh
-            # snapshot, where it finds the payment settled and changes
-            # nothing, instead of answering 500.
-            raise
-        except Exception:
-            _logger.exception("Raiffeisen webhook processing failed")
-            return request.make_json_response(
-                {"error": "processing failed"}, status=500
-            )
+        # Odoo 20: queue the data; the processing cron locks the
+        # transaction and asks the gateway in _apply_updates, so the
+        # webhook, the return and the status poll can no longer race.
+        tx_sudo._record(notification_data)
 
         # Acknowledge receipt — RaiAccept expects HTTP 200
         return ""

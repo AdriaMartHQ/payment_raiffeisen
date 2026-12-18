@@ -1,6 +1,10 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <odoo>
 
+    <!-- Odoo 20: payment.provider.state was replaced by `is_live` (+ `active`).
+         `required` is evaluated per field, regardless of the parent group's
+         `invisible`, so each one repeats `code == 'raiffeisen'`; the sandbox
+         condition mirrors _check_raiffeisen_credentials (published test mode). -->
     <record id="payment_provider_form_raiffeisen" model="ir.ui.view">
         <field name="name">payment.provider.form.raiffeisen</field>
         <field name="model">payment.provider</field>
@@ -10,35 +14,34 @@
                 <group invisible="code != 'raiffeisen'"
                        name="raiffeisen_credentials"
                        string="Raiffeisen RaiAccept">
-                    <!-- Production credentials: shown only in enabled state -->
+                    <!-- Production credentials: shown only in live mode -->
                     <group string="Production Credentials"
-                           invisible="state != 'enabled'">
+                           invisible="not is_live">
                         <field name="raiffeisen_api_username"
                                string="Username"
-                               required="state == 'enabled'"
+                               required="code == 'raiffeisen' and is_live"
                                copy="False"/>
                         <field name="raiffeisen_api_password"
                                string="Password"
                                password="True"
-                               required="state == 'enabled'"
+                               required="code == 'raiffeisen' and is_live"
                                copy="False"/>
                     </group>
-                    <!-- Sandbox credentials: shown only in test state -->
+                    <!-- Sandbox credentials: shown only in test mode -->
                     <group string="Sandbox Credentials"
-                           invisible="state != 'test'">
+                           invisible="is_live">
                         <field name="raiffeisen_sandbox_username"
                                string="Sandbox Username"
-                               required="state == 'test'"
+                               required="code == 'raiffeisen' and not is_live and is_published"
                                copy="False"/>
                         <field name="raiffeisen_sandbox_password"
                                string="Sandbox Password"
                                password="True"
-                               required="state == 'test'"
+                               required="code == 'raiffeisen' and not is_live and is_published"
                                copy="False"/>
                     </group>
                     <!-- Currency settings: always visible -->
-                    <group string="Currency Settings"
-                           invisible="state == 'disabled'">
+                    <group string="Currency Settings">
                         <field name="raiffeisen_gateway_currency"/>
                         <field name="raiffeisen_currency_rate"/>
                     </group>

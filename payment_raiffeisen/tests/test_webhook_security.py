@@ -43,7 +43,7 @@ class TestProviderHelpers(TransactionCase):
         cls.provider = cls.env["payment.provider"].create({
             "name": "Raiffeisen Test",
             "code": "raiffeisen",
-            "state": "test",
+            "is_live": False,
             "raiffeisen_sandbox_username": "u",
             "raiffeisen_sandbox_password": "p",
         })

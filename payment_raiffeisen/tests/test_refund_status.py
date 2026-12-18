@@ -13,11 +13,13 @@ from unittest.mock import patch
 
 from odoo.tests import TransactionCase, tagged
 
+from .common import RaiffeisenProcessingMixin
+
 PROVIDER = "odoo.addons.payment_raiffeisen.models.payment_provider.PaymentProvider"
 
 
 @tagged("post_install", "-at_install")
-class TestRefundStatus(TransactionCase):
+class TestRefundStatus(RaiffeisenProcessingMixin, TransactionCase):
 
     @classmethod
     def setUpClass(cls):
@@ -25,14 +27,16 @@ class TestRefundStatus(TransactionCase):
         cls.provider = cls.env["payment.provider"].create({
             "name": "Raiffeisen Test",
             "code": "raiffeisen",
-            "state": "test",
+            "is_live": False,
             "raiffeisen_sandbox_username": "u",
             "raiffeisen_sandbox_password": "p",
         })
         cls.rsd = cls.env.ref("base.RSD")
         cls.rsd.active = True
         cls.partner = cls.env["res.partner"].create({"name": "Buyer"})
-        cls.card = cls.env.ref("payment.payment_method_card")
+        # Odoo 20: payment methods are provider-specific.
+        cls.card = cls.env["payment.method"].create(
+            {"name": "Card", "code": "card", "provider_id": cls.provider.id})
 
     def _paid_tx(self, reference):
         source = self.env["payment.transaction"].create({
@@ -47,7 +51,7 @@ class TestRefundStatus(TransactionCase):
             "raiffeisen_gateway_currency": "RSD",
             "raiffeisen_currency_rate": 1.0,
         })
-        source._set_done()
+        self._safe(source)._set_done()
         return source
 
     @staticmethod
@@ -59,12 +63,14 @@ class TestRefundStatus(TransactionCase):
     def _refund(self, source, response, amount=None):
         with patch(PROVIDER + "._raiffeisen_refund", return_value=response) as post:
             refund = source._refund(amount)
+        self._run_processing()
         return refund, post
 
     def _cron(self, listing):
         with patch(PROVIDER + "._raiffeisen_get_order_status", return_value={"status": "PAID"}), \
                 patch(PROVIDER + "._raiffeisen_get_order_transactions", return_value=listing):
             self.env["payment.transaction"]._cron_raiffeisen_sync_pending_refunds()
+            self._run_processing()
 
     def test_missing_status_is_pending_not_failed(self):
         refund, _post = self._refund(self._paid_tx("RF-1"), {"transactionId": "TX-REFUND"})
@@ -78,6 +84,19 @@ class TestRefundStatus(TransactionCase):
         self.assertEqual(refund.state, "pending")
         self._cron(self._listed("SUCCESS"))
         self.assertEqual(refund.state, "done")
+
+    def test_sent_refund_whose_answer_was_lost_is_settled(self):
+        source = self._paid_tx("RF-7")
+        tx_model = type(source)
+        with patch(PROVIDER + "._raiffeisen_refund", return_value={"transactionId": "TX-REFUND"}), \
+                patch.object(tx_model, "_process", autospec=True, side_effect=Exception("boom")):
+            refund = source._refund()
+            self._run_processing()
+        self.assertEqual(refund.state, "draft")
+        self.assertTrue(refund.payment_data_ids.errored)
+        self._cron(self._listed("SUCCESS"))
+        self.assertEqual(refund.state, "done",
+                         "The bank refunded it; Odoo must not keep showing nothing refunded.")
 
     def test_cron_marks_rejected_refund_error(self):
         refund, _post = self._refund(self._paid_tx("RF-3"), {"transactionId": "TX-REFUND"})

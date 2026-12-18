@@ -3,22 +3,21 @@
 RaiAccept did not POST the webhook for the first production payment
 (2026-10-21); only the customer's return arrived. A customer closing the
 tab after 3-D Secure would have left a charged card on a draft
-transaction. The cron now asks the gateway, settles the payment through
-`_process` and post-processes it once. The gateway is mocked; nothing
-goes out.
+transaction. The cron now asks the gateway about it. In Odoo 20 it
+queues a payload that the payment processing cron applies with the
+transaction locked, then post-processes once. The gateway is mocked;
+nothing goes out.
 """
 
-import uuid
 from datetime import timedelta
 from unittest.mock import patch
-
-from psycopg2.errors import SerializationFailure
 
 from odoo import fields
 from odoo.tests import TransactionCase, tagged
 
+from .common import RaiffeisenProcessingMixin
+
 PROVIDER = "odoo.addons.payment_raiffeisen.models.payment_provider.PaymentProvider"
-COMMIT = "odoo.addons.base.models.ir_cron.IrCron._commit_progress"
 
 # Shape of the real production payloads (values made up).
 PURCHASE = {"transactionId": "TX-PURCHASE", "transactionType": "PURCHASE",
@@ -63,7 +62,7 @@ class _Gateway:
 
 
 @tagged("post_install", "-at_install")
-class TestStatusPoll(TransactionCase):
+class TestStatusPoll(RaiffeisenProcessingMixin, TransactionCase):
 
     @classmethod
     def setUpClass(cls):
@@ -71,18 +70,16 @@ class TestStatusPoll(TransactionCase):
         cls.provider = cls.env["payment.provider"].create({
             "name": "Raiffeisen Test",
             "code": "raiffeisen",
-            "state": "test",
+            "is_live": False,
             "raiffeisen_sandbox_username": "u",
             "raiffeisen_sandbox_password": "p",
         })
         cls.rsd = cls.env.ref("base.RSD")
         cls.rsd.active = True
         cls.partner = cls.env["res.partner"].create({"name": "Buyer"})
-        cls.card = cls.env.ref("payment.payment_method_card")
-        # Commits are not allowed inside a test; the poll commits per payment.
-        patcher = patch(COMMIT, return_value=float("inf"))
-        patcher.start()
-        cls.addClassCleanup(patcher.stop)
+        # Odoo 20: payment methods are provider-specific.
+        cls.card = cls.env["payment.method"].create(
+            {"name": "Card", "code": "card", "provider_id": cls.provider.id})
 
     def _tx(self, reference, age=timedelta(minutes=10), **values):
         tx = self.env["payment.transaction"].create({
@@ -107,8 +104,10 @@ class TestStatusPoll(TransactionCase):
         return tx
 
     def _cron(self, status=None, error=None):
+        """One poll run, then the payment processing cron it wakes."""
         with _Gateway(self.env, status, error) as gateway:
             self.env["payment.transaction"]._cron_raiffeisen_sync_pending_payments()
+            self._run_processing()
         return gateway
 
     def test_success_is_settled_and_post_processed_once(self):
@@ -119,6 +118,7 @@ class TestStatusPoll(TransactionCase):
         self.assertEqual(tx.raiffeisen_tx_id, "TX-PURCHASE",
                          "The purchase id is needed for refunds.")
         self.assertEqual(gateway.post_processed, [tx.id])
+        self.assertFalse(tx.payment_data_ids, "The queued poll was consumed.")
         again = self._cron("PAID")
         again.order_mock.assert_not_called()
         self.assertEqual(again.post_processed, [])
@@ -126,22 +126,23 @@ class TestStatusPoll(TransactionCase):
     def test_pending_or_unknown_status_changes_nothing(self):
         draft = self._tx("POLL-2")
         pending = self._tx("POLL-3")
-        pending._set_pending()
-        pending.is_post_processed = True
+        self._safe(pending)._set_pending()
+        self._safe(pending).is_post_processed = True
         for status in ("PENDING", "SOMETHING_NEW", ""):
             gateway = self._cron(status)
             self.assertEqual((draft.state, pending.state), ("draft", "pending"),
                              f"Status {status!r} is not final.")
             self.assertFalse(draft.raiffeisen_tx_id)
-            self.assertEqual(gateway.post_processed, [])
+            self.assertFalse(draft.state_message)
         self.assertEqual(gateway.order_mock.call_count, 2, "Asked again on the next run.")
 
     def test_failed_query_changes_nothing(self):
         tx = self._tx("POLL-4")
-        gateway = self._cron(error=Exception("gateway down"))
+        self._cron(error=Exception("gateway down"))
         self.assertEqual(tx.state, "draft",
                          "A draft must not turn pending: Odoo would mail the customer.")
-        self.assertEqual(gateway.post_processed, [])
+        self.assertFalse(tx.payment_data_ids.filtered("errored"),
+                         "A failed query is retried by the next poll, not parked as errored.")
 
     def test_failed_and_canceled_payments(self):
         failed = self._tx("POLL-5")
@@ -153,8 +154,8 @@ class TestStatusPoll(TransactionCase):
 
     def test_settled_payment_not_asked_again(self):
         tx = self._tx("POLL-7")
-        tx._set_done()
-        tx.is_post_processed = True
+        self._safe(tx)._set_done()
+        self._safe(tx).is_post_processed = True
         gateway = self._cron("PAID")
         gateway.order_mock.assert_not_called()
         self.assertEqual(gateway.post_processed, [])
@@ -164,9 +165,9 @@ class TestStatusPoll(TransactionCase):
         too_new = self._tx("POLL-9", age=timedelta(minutes=2))
         no_order = self._tx("POLL-10", raiffeisen_order_id=False)
         paid = self._tx("POLL-11")
-        paid._set_done()
+        self._safe(paid)._set_done()
         refund = paid._create_child_transaction(paid.amount, is_refund=True)
-        refund.raiffeisen_order_id = paid.raiffeisen_order_id
+        self._safe(refund).raiffeisen_order_id = paid.raiffeisen_order_id
         gateway = self._cron("PAID")
         gateway.order_mock.assert_not_called()
         self.assertEqual(
@@ -178,134 +179,41 @@ class TestStatusPoll(TransactionCase):
         first = self._tx("POLL-12")
         second = self._tx("POLL-13")
         with patch.object(type(first), "_process", autospec=True,
-                          side_effect=[Exception("boom"), first.browse()]) as process:
+                          side_effect=[Exception("boom"), None]) as process:
             self._cron("PAID")
         self.assertEqual(process.call_count, 2)
         self.assertEqual((first.state, second.state), ("draft", "draft"))
+        self.assertTrue(first.payment_data_ids.errored, "Parked for a look, as Odoo does.")
+        # An errored payload does not stop the poll from asking again.
+        gateway = self._cron("PAID")
+        self.assertEqual((first.state, second.state), ("done", "done"))
+        self.assertEqual(sorted(gateway.post_processed), sorted((first | second).ids))
 
+    def test_queued_already_is_not_queued_twice(self):
+        tx = self._tx("POLL-14")
+        with _Gateway(self.env, "PAID"):
+            self.env["payment.transaction"]._cron_raiffeisen_sync_pending_payments()
+            self.env["payment.transaction"]._cron_raiffeisen_sync_pending_payments()
+        self.assertEqual(len(tx.payment_data_ids), 1)
 
-@tagged("post_install", "-at_install")
-class TestStatusPollConcurrency(TransactionCase):
-    """The webhook and the cron settling one payment at the same time.
-
-    Runs on separate, committed cursors so PostgreSQL's REPEATABLE READ
-    conflict detection is real. The test cursor itself writes nothing.
-    """
-
-    def setUp(self):
-        super().setUp()
-        self.ref = "POLL-CONCURRENT-" + uuid.uuid4().hex[:8]
-        with self.registry.cursor() as cr:
-            env = self.env(cr=cr)
-            provider = env["payment.provider"].create({
-                "name": "Raiffeisen " + self.ref,
-                "code": "raiffeisen",
-                "state": "test",
-                "raiffeisen_sandbox_username": "u",
-                "raiffeisen_sandbox_password": "p",
-            })
-            partner = env["res.partner"].create({"name": "Concurrent Buyer"})
-            tx = env["payment.transaction"].create({
-                "provider_id": provider.id,
-                "payment_method_id": env.ref("payment.payment_method_card").id,
-                "reference": self.ref,
-                "amount": 496.0,
-                "currency_id": env.company.currency_id.id,
-                "partner_id": partner.id,
-                "operation": "online_redirect",
-                "raiffeisen_order_id": "ORD-" + self.ref,
-                "raiffeisen_gateway_currency": "RSD",
-                "raiffeisen_currency_rate": 1.0,
-            })
-            self.tx_id, self.partner_id, self.provider_id = tx.id, partner.id, provider.id
-        self.addCleanup(self._cleanup)
-
-    def _cleanup(self):
-        # Best effort: with accounting installed, post-processing posts a
-        # payment that cannot simply be deleted. The reference is unique
-        # per run, so leftovers do not break the next run.
-        with self.registry.cursor() as cr:
-            env = self.env(cr=cr)
-            try:
-                with cr.savepoint():
-                    env["payment.transaction"].browse(self.tx_id).unlink()
-                    env["res.partner"].browse(self.partner_id).unlink()
-                    env["payment.provider"].browse(self.provider_id).state = "disabled"
-                    env["payment.provider"].browse(self.provider_id).unlink()
-            except Exception:
-                with cr.savepoint():
-                    env["payment.provider"].browse(self.provider_id).state = "disabled"
-
-    def _env(self, cr):
-        return self.env(cr=cr)
-
-    def _state(self):
-        with self.registry.cursor() as cr:
-            cr.execute(
-                "SELECT state, is_post_processed FROM payment_transaction WHERE id = %s",
-                [self.tx_id],
-            )
-            return cr.fetchone()
-
-    def _webhook(self, env):
-        env["payment.transaction"].sudo()._process(
-            "raiffeisen", {"orderIdentification": "ORD-" + self.ref,
-                           "merchantOrderReference": self.ref,
-                           "status": "PAID"},
-        )
-        env.flush_all()
-
-    def test_webhook_first_then_cron_with_stale_snapshot(self):
-        with _Gateway(self.env, "PAID") as gateway, \
-                self.registry.cursor() as cron_cr, self.registry.cursor() as hook_cr:
-            cron_env = self._env(cron_cr)
-            # The cron's snapshot starts before the webhook commits.
-            cron_tx = cron_env["payment.transaction"].browse(self.tx_id)
-            self.assertEqual(cron_tx.state, "draft")
-            self._webhook(self._env(hook_cr))
-            hook_cr.commit()
-            self.assertEqual(cron_tx._raiffeisen_poll_status(), "",
-                             "The cron must back off from a payment the webhook settled.")
-            cron_cr.rollback()
-        self.assertEqual(self._state(), ("done", False),
-                         "Post-processing is left to the /payment/status poll or Odoo's cron.")
-        self.assertEqual(gateway.post_processed, [])
-
-    def test_cron_first_then_webhook_is_replayed_as_no_op(self):
-        with _Gateway(self.env, "PAID") as gateway, \
-                self.registry.cursor() as cron_cr, self.registry.cursor() as hook_cr:
-            hook_env = self._env(hook_cr)
-            # The webhook's snapshot starts before the cron commits.
-            self.assertEqual(
-                hook_env["payment.transaction"].browse(self.tx_id).state, "draft")
-            cron_env = self._env(cron_cr)
-            self.assertEqual(
-                cron_env["payment.transaction"].browse(self.tx_id)._raiffeisen_poll_status(),
-                "done",
-            )
-            cron_cr.commit()
-            with self.assertRaises(SerializationFailure):
-                self._webhook(hook_env)
-            hook_cr.rollback()
-        self.assertEqual(gateway.post_processed, [self.tx_id])
-        self.assertEqual(self._state(), ("done", True))
-        # Odoo replays the request on a fresh snapshot: nothing left to do.
-        with _Gateway(self.env, "PAID") as replay, self.registry.cursor() as cr:
-            self._webhook(self._env(cr))
-        self.assertEqual(self._state(), ("done", True))
-        self.assertEqual(replay.post_processed, [])
-
-    def test_post_processing_claimed_by_another_flow_is_skipped(self):
+    def test_webhook_and_poll_for_one_payment_settle_it_once(self):
+        """The webhook and the poll used to race on the row; Odoo 20
+        applies queued payloads one by one with the row locked."""
+        tx = self._tx("POLL-15")
+        tx._record({"orderIdentification": tx.raiffeisen_order_id,
+                    "merchantOrderReference": tx.reference, "status": "PAID"})
+        # Queued directly: the poll itself skips a payment with data waiting.
+        tx._raiffeisen_queue({"raiffeisen_poll": True})
         with _Gateway(self.env, "PAID") as gateway:
-            with self.registry.cursor() as cr:
-                self._env(cr)["payment.transaction"].browse(self.tx_id)._set_done()
-            with self.registry.cursor() as cron_cr, self.registry.cursor() as poll_cr:
-                cron_tx = self._env(cron_cr)["payment.transaction"].browse(self.tx_id)
-                self.assertFalse(cron_tx.is_post_processed)  # snapshot taken
-                # The customer's /payment/status poll post-processes it meanwhile.
-                self._env(poll_cr)["payment.transaction"].browse(self.tx_id)._post_process()
-                poll_cr.commit()
-                cron_tx._raiffeisen_post_process_once()
-                cron_cr.rollback()
-        self.assertEqual(gateway.post_processed, [self.tx_id], "Post-processed once, by the poll.")
-        self.assertEqual(self._state(), ("done", True))
+            self._run_processing()
+        self.assertEqual(tx.state, "done")
+        self.assertFalse(tx.payment_data_ids)
+        self.assertEqual(gateway.post_processed, [tx.id], "Post-processed once.")
+
+    def test_return_of_unpaid_payment_is_pending(self):
+        """Outside the poll, a non-final status still means pending (as in 19)."""
+        tx = self._tx("POLL-16")
+        tx._record({"ref": tx.reference})
+        with _Gateway(self.env, "PENDING"):
+            self._run_processing()
+        self.assertEqual(tx.state, "pending")
