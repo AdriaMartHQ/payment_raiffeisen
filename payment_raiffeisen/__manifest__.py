@@ -1,6 +1,6 @@
 {
     "name": "Payment Provider: Raiffeisen RaiAccept",
-    "version": "20.0.1.7.0",
+    "version": "20.0.1.7.1",
     "category": "Accounting/Payment Providers",
     "sequence": 370,
     "summary": "Accept online card payments via Raiffeisen Bank RaiAccept gateway (Serbia & SEE).",

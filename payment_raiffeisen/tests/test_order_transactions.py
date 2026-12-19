@@ -101,7 +101,9 @@ class TestOrderTransactions(RaiffeisenProcessingMixin, TransactionCase):
         with patch(PROVIDER + "._raiffeisen_get_order_transactions",
                    return_value=[self.PURCHASE]), \
                 patch(PROVIDER + "._raiffeisen_refund",
-                      return_value={"transactionId": "TX-REFUND", "status": "SUCCESS"}) as send:
+                      return_value={"transactionId": "TX-REFUND", "status": "SUCCESS",
+                                    "transactionAmount": 496,
+                                    "transactionCurrency": "RSD"}) as send:
             refund._send_refund_request()
         self._run_processing()
         send.assert_called_once_with("ORD-1", "TX-PURCHASE", 496, "RSD")
