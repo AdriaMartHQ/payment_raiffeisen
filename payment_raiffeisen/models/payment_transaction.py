@@ -15,6 +15,8 @@ _STATUS_MAP = {
     "CANCELED": "cancel",
     "ABANDONED": "error",
 }
+# Gateway statuses of a transaction that moved no money.
+_GATEWAY_FAILED = ("FAILED", "CANCELED", "ABANDONED")
 
 
 class PaymentTransaction(models.Model):
@@ -38,6 +40,15 @@ class PaymentTransaction(models.Model):
         readonly=True,
         digits=(12, 6),
         help="Exchange rate at checkout time, snapshotted from provider.",
+    )
+    raiffeisen_needs_review = fields.Boolean(
+        string="Needs manual review",
+        readonly=True,
+        copy=False,
+        help="The bank answered a refund with another amount or currency "
+             "than requested. The refund stays pending - it blocks further "
+             "refunds and the shipment of the order - until a person has "
+             "checked it with the bank and settled it by hand.",
     )
 
     # ── FIX #1: Use _get_specific_rendering_values (not processing) ──
@@ -206,6 +217,8 @@ class PaymentTransaction(models.Model):
         # Refund child transactions: handle async status updates
         # without re-querying the parent order's invoice amount
         is_refund = bool(self.source_transaction_id)
+        if is_refund and self.raiffeisen_needs_review:
+            return  # settled by a person, never by a later bank answer
         refund_response = payment_data.get("raiffeisen_refund_response")
         if is_refund and isinstance(refund_response, dict):
             self._raiffeisen_apply_refund_response(refund_response)
@@ -228,28 +241,18 @@ class PaymentTransaction(models.Model):
                 )
                 if refund_tx:
                     gateway_status = refund_tx.get("status", "PENDING")
-                    # Verify refund amount matches what we requested
-                    gw_refund_amt = refund_tx.get("amount")
-                    if gw_refund_amt is not None:
-                        rate = self.raiffeisen_currency_rate or 1.0
-                        gw_currency = (
-                            self.raiffeisen_gateway_currency or "RSD"
+                    # Before a refund is done, the bank must have refunded
+                    # what we asked for. The transaction list carries
+                    # transactionAmount and transactionCurrency (not
+                    # "amount"/"currency"); here they are required.
+                    if _STATUS_MAP.get(gateway_status) == "done":
+                        problem = self._raiffeisen_refund_mismatch(
+                            refund_tx.get("transactionAmount"),
+                            refund_tx.get("transactionCurrency"),
+                            required=True,
                         )
-                        factor = self.provider_id._raiffeisen_minor_unit_factor(
-                            gw_currency
-                        )
-                        expected = int(
-                            round(abs(self.amount) * rate * factor)
-                        )
-                        if abs(gw_refund_amt - expected) > 1:
-                            self._set_error(
-                                state_message=_(
-                                    "Refund amount mismatch: gateway "
-                                    "returned %s, expected %s "
-                                    "(in minor units).",
-                                    gw_refund_amt, expected,
-                                )
-                            )
+                        if problem:
+                            self._raiffeisen_flag_review(problem)
                             return
                 else:
                     # Our tx not in list yet; stay pending
@@ -390,6 +393,17 @@ class PaymentTransaction(models.Model):
             [source_tx.id],
         )
         source_tx.invalidate_recordset(["child_transaction_ids"])
+        held = source_tx.child_transaction_ids.filtered(
+            lambda t: t != self and t.raiffeisen_needs_review
+        )
+        if held:
+            # Its pending amount is not what the bank moved: the cap
+            # below cannot be trusted until a person has settled it.
+            raise ValidationError(_(
+                "Cannot refund: refund %s of this payment is held for manual "
+                "review (the bank answered another amount). Settle it first.",
+                ", ".join(held.mapped("reference")),
+            ))
         other_refunds = source_tx.child_transaction_ids.filtered(
             lambda t: t != self and t.operation == "refund"
             and t.state in ("draft", "pending", "authorized", "done")
@@ -426,6 +440,13 @@ class PaymentTransaction(models.Model):
         factor = self.provider_id._raiffeisen_minor_unit_factor(currency)
         amount_cents = int(round(abs(self.amount) * rate * factor))
 
+        # The refund POST carries no idempotency key. When it succeeded but
+        # what follows failed, the refund record was rolled back while the
+        # bank still pays it out, and a retry would refund the money twice.
+        # Such a refund shows on the gateway with an id that no refund in
+        # Odoo holds: then nothing is sent until a person has reconciled.
+        self._raiffeisen_check_no_unknown_refunds(source_tx, order_id)
+
         # Send refund to RaiAccept
         provider = self.provider_id
         resp = provider._raiffeisen_refund(
@@ -456,25 +477,25 @@ class PaymentTransaction(models.Model):
         processing (seen on production 2026-10-21: no status, SUCCESS
         three seconds later). An unknown status is pending, never a
         failure; the cron reads the final one from the gateway.
+
+        A success is taken from the answer only when it states the
+        refunded amount and currency and they match; otherwise the
+        refund stays pending and the cron settles it from the gateway's
+        transaction list, which always carries them (a done refund is
+        never asked about again).
         """
-        rate = self.raiffeisen_currency_rate or 1.0
-        currency = self.raiffeisen_gateway_currency or "RSD"
-        factor = self.provider_id._raiffeisen_minor_unit_factor(currency)
-        amount_cents = int(round(abs(self.amount) * rate * factor))
-
-        gw_refund_amt = resp.get("amount")
-        if gw_refund_amt is not None and abs(gw_refund_amt - amount_cents) > 1:
-            self._set_error(
-                state_message=_(
-                    "Refund amount mismatch: gateway returned %s, "
-                    "expected %s (in minor units).",
-                    gw_refund_amt, amount_cents,
-                )
-            )
-            return
-
         refund_status = resp.get("status") or ""
         odoo_state = _STATUS_MAP.get(refund_status, "pending")
+        if odoo_state not in ("error", "cancel"):
+            gw_amount = resp.get("transactionAmount", resp.get("amount"))
+            gw_currency = resp.get("transactionCurrency", resp.get("currency"))
+            problem = self._raiffeisen_refund_mismatch(gw_amount, gw_currency)
+            if problem:
+                self._raiffeisen_flag_review(problem)
+                return
+            if gw_amount is None or not gw_currency:
+                odoo_state = "pending"
+
         if odoo_state == "done":
             self._set_done()
         elif odoo_state in ("error", "cancel"):
@@ -487,6 +508,156 @@ class PaymentTransaction(models.Model):
         else:
             # Settled later by _cron_raiffeisen_sync_pending_refunds
             self._set_pending()
+
+    # ── Refund safety (20.0.1.7.1) ───────────────────────────────────
+
+    def _raiffeisen_refund_mismatch(self, gw_amount, gw_currency, required=False):
+        """Why the bank's refund differs from this refund, or "".
+
+        Amounts are compared in the gateway's minor unit, the unit the
+        refund POST sends and the order invoice uses (RSD: whole dinars;
+        EUR: cents, by the same rule - not confirmed for refunds with the
+        bank yet, so an EUR refund the bank reports in euros is held for
+        review instead of being trusted). A missing amount or currency is
+        a problem only when `required` (the transaction list); the POST
+        answer may come without them.
+        """
+        self.ensure_one()
+        currency = self.raiffeisen_gateway_currency or "RSD"
+        if required and (gw_amount is None or not gw_currency):
+            return _("The bank reports the refund as done without its "
+                     "amount or currency.")
+        if gw_currency and gw_currency != currency:
+            return _(
+                "Refund currency mismatch: the bank reports %(got)s, "
+                "%(expected)s was requested.",
+                got=gw_currency, expected=currency,
+            )
+        if gw_amount is None:
+            return ""
+        rate = self.raiffeisen_currency_rate or 1.0
+        factor = self.provider_id._raiffeisen_minor_unit_factor(currency)
+        expected = int(round(abs(self.amount) * rate * factor))
+        try:
+            got = float(gw_amount)
+        except (TypeError, ValueError):
+            got = None
+        if got is None or abs(got - expected) > 1:
+            return _(
+                "Refund amount mismatch: the bank reports %(got)s, "
+                "%(expected)s was requested (minor units).",
+                got=gw_amount, expected=expected,
+            )
+        return ""
+
+    def _raiffeisen_flag_review(self, problem):
+        """Hold a refund the bank answered differently: pending, flagged.
+
+        Not `error`: an errored refund no longer counts as money on its
+        way back, so the payment would look refundable again and Refund &
+        Cancel could send a second refund, and the shipment guard would
+        let the goods go. Pending keeps both blocked. Runs inside the
+        payment processing: nothing here may raise.
+
+        A refund already `done` stays done (Odoo allows no way back, and
+        its payment is booked): only one done before 20.0.1.7.1, when the
+        amount was never checked, can get here. The flag still blocks
+        every further refund of the payment, and the to-do asks a person
+        to correct the booking.
+        """
+        self.ensure_one()
+        message = _("%s Held for manual review: check the refund with the "
+                    "bank and settle it by hand.", problem)
+        _logger.error("Raiffeisen refund %s: %s", self.reference, problem)
+        # Safe write: called from the processing cron (this transaction
+        # locked) or from `_send_refund_request` of a sibling, which holds
+        # the lock on the source row that the processing cron takes too.
+        safe = self.with_context(payment_safe_write=True)
+        safe._set_pending(state_message=message)
+        safe.write({
+            "raiffeisen_needs_review": True,
+            "state_message": message,
+        })
+        source = self.source_transaction_id.sudo()
+        # sale is not a dependency of this module
+        orders = source.sale_order_ids if "sale_order_ids" in source._fields else []
+        for order in orders:
+            try:
+                with self.env.cr.savepoint():
+                    order.message_post(body=message)
+                    order.activity_schedule(
+                        "mail.mail_activity_data_todo",
+                        summary=_("Card refund needs manual review"),
+                        note=message,
+                        user_id=(order.user_id or self.env.ref(
+                            "base.user_admin", raise_if_not_found=False
+                        ) or self.env.user).id,
+                    )
+            except Exception:  # noqa: BLE001 - see docstring
+                _logger.exception(
+                    "Raiffeisen: could not notify %s about refund %s",
+                    order.name, self.reference,
+                )
+
+    def _raiffeisen_check_no_unknown_refunds(self, source_tx, order_id):
+        """Refuse to send while the gateway holds a refund Odoo does not know.
+
+        A refund the bank did not fail counts as moved money. It must
+        match a refund recorded in Odoo by its gateway id, and that refund
+        must not be errored or canceled: Odoo then no longer counts it as
+        refunded (e.g. an amount mismatch before 20.0.1.7.1 was set to
+        error while the bank paid it). A refund the bank failed moved no
+        money and is ignored. When the list cannot be read, nothing is
+        sent either: the check is what stands between a retry and a
+        second payout.
+        """
+        try:
+            txs = self.provider_id._raiffeisen_get_order_transactions(order_id)
+        except Exception as error:  # noqa: BLE001 - becomes a refusal
+            raise ValidationError(_(
+                "Cannot refund now: the existing refunds of this payment "
+                "could not be checked with the bank (%s). Try again later.",
+                error,
+            )) from error
+        recorded = {
+            t.raiffeisen_tx_id: t
+            for t in source_tx.child_transaction_ids
+            if t != self and t.raiffeisen_tx_id
+        }
+        unknown, held = [], self.browse()
+        for gw_tx in txs:
+            status = (gw_tx.get("status") or "").upper()
+            if ("REFUND" not in (gw_tx.get("transactionType") or "").upper()
+                    or status in _GATEWAY_FAILED):
+                continue
+            child = recorded.get(gw_tx.get("transactionId"))
+            if not child or child.state in ("error", "cancel"):
+                unknown.append(gw_tx.get("transactionId") or "?")
+                continue
+            # A recorded refund still counts with the amount Odoo asked
+            # for: the cap above is only right if the bank moved that.
+            problem = child._raiffeisen_refund_mismatch(
+                gw_tx.get("transactionAmount"),
+                gw_tx.get("transactionCurrency"),
+                required=_STATUS_MAP.get(status) == "done",
+            )
+            if problem:
+                child._raiffeisen_flag_review(problem)  # kept: _refund does not roll back
+                held |= child
+        if held:
+            raise ValidationError(_(
+                "Not sent: the bank's record of refund %s differs from Odoo's; "
+                "it is now held for manual review. Settle it first.",
+                ", ".join(held.mapped("reference")),
+            ))
+        if unknown:
+            raise ValidationError(_(
+                "Not sent: the bank has refund(s) %(ids)s for this payment "
+                "that Odoo does not count as refunded (not recorded, or "
+                "marked failed). Check them with the bank and record them "
+                "before refunding again.",
+                ids=", ".join(unknown),
+            ))
 
     # ── Scheduled status queries ─────────────────────────────────────
     #
@@ -522,6 +693,7 @@ class PaymentTransaction(models.Model):
         refunds = self.search([
             ("provider_code", "=", "raiffeisen"),
             ("operation", "=", "refund"),
+            ("raiffeisen_needs_review", "=", False),
             "|",
             ("state", "=", "pending"),
             "&", ("state", "=", "draft"), ("raiffeisen_tx_id", "!=", False),
